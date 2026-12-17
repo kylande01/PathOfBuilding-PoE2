@@ -109,6 +109,8 @@ def load_unique_blocks(path: Path) -> tuple[UniqueBlock, ...]:
 def parse_mod_line(
         line: str,
         line_number: int,
+        *,
+        mod_group: str = "explicit"
 ) -> ModOccurrence | None:
     line_match = MOD_LINE_PATTERN.match(line)
 
@@ -129,6 +131,7 @@ def parse_mod_line(
         id_end_index=id_end_index,
         variant_numbers=variant_numbers,
         version_numbers=version_numbers,
+        mod_group=mod_group,
     )
 
 def is_historical_variant(label: str) -> bool:
@@ -190,11 +193,22 @@ def find_mod_occurrences(
         known_mod_ids: Collection[str],
 ) -> tuple[ModOccurrence, ...]:
     occurrences: list[ModOccurrence] = []
+    remaining_implicits = 0
 
     for offset, line in enumerate(block.lines):
+        if remaining_implicits > 0:
+            mod_group = "implicit"
+            remaining_implicits -= 1
+        elif line.startswith("Implicits: "):
+            remaining_implicits = int(line.removeprefix("Implicits: "))
+            continue
+        else:
+            mod_group = "explicit"
+
         occurrence = parse_mod_line(
             line,
             line_number=block.start_line + offset,
+            mod_group=mod_group,
         )
 
         if (

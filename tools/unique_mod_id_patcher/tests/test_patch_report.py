@@ -4,6 +4,9 @@ from dataclasses import replace
 from unique_mod_id_patcher import matcher, report
 from unique_mod_id_patcher.models import (
     ModStat,
+    BaseMigrationReview,
+    ImplicitVerdict,
+    ItemComparison,
     PatchSkipReason,
     SkippedPatchBlock,
     UniqueBlock,
@@ -176,6 +179,7 @@ class PatchReportTests(unittest.TestCase):
                 "Items compared: 3",
                 "Items changed: 2",
                 "Items unchanged: 1",
+                "Items requiring implicit review: 0"
                 "",
                 "Modifiers removed: 1",
                 "Modifiers added: 2",
@@ -247,6 +251,31 @@ class PatchReportTests(unittest.TestCase):
                 "  Beta (line 25)",
                 "Ambiguous previous identity: 0",
             ]),
+        )
+
+    def test_implicit_verdict_in_report(self) -> None:
+        old = UniqueItem("Example", "Double Belt", False, ())
+        new = replace(old, mods=(UniqueMod("implicit", "SlotMod", ()),))
+        block = UniqueBlock(old.name, 1, (old.name, old.base_type), ())
+        same = matcher.compare_explicit_mod_ids(old, new)
+
+        pair = ItemComparison(
+            block, old, new, same, matcher.compare_implicit_mod_ids(old, new),
+            ImplicitVerdict.CHARM_SLOT_REVIEW,
+        )
+
+        migration = BaseMigrationReview(
+            block, replace(old, base_type="Old Belt"), old,
+            same, same, ImplicitVerdict.MATCH,
+        )
+
+        self.assertIn(
+            "Base implicit IDs: Charm slot review",
+            report.format_patch_details((pair,)),
+        )
+        self.assertIn(
+            "Base implicit IDs: Match",
+            report.format_migration_reviews((migration,)),
         )
 
 if __name__ == "__main__":

@@ -1,10 +1,13 @@
 from .models import (
+    BaseMigrationReview,
     BlockAnalysis,
-    ExplicitModDiff,
+    ItemComparison,
+    ModDiff,
     ModMatchStatus,
     ModStat,
     PatchSkipReason,
     SkippedPatchBlock,
+    UniqueBlock,
     UniqueItem,
 )
 
@@ -81,10 +84,19 @@ def format_analysis_summary(
 
 def format_analysis_report(
             analyses: tuple[BlockAnalysis, ...],
+            *,
+            show_sources: bool = False,
 ) -> str:
     lines = [format_analysis_summary(analyses)]
 
     for analysis in analyses:
+        if show_sources and any(
+            match.status is not ModMatchStatus.ALREADY_CURRENT
+            for match in analysis.mod_matches
+        ):
+            lines.append("")
+            lines.append(_format_block_heading(analysis.block))
+
         for match in analysis.mod_matches:
             if (
                 match.status is ModMatchStatus.REPLACEMENT
@@ -142,8 +154,13 @@ def _format_stats(stats: tuple[ModStat, ...]) -> str:
         for stat in stats
     )
 
-def format_item_diff(item: UniqueItem, diff: ExplicitModDiff) -> str:
+def format_item_diff(item: UniqueItem, diff: ModDiff) -> str:
     lines = [f"{item.name} ({item.base_type})"]
+    lines.extend(_format_modifier_lines(diff))
+    return "\n".join(lines)
+
+def _format_modifier_lines(diff: ModDiff) -> list[str]:
+    lines: list[str] = []
 
     lines.extend(
         f"Removed: {mod_id}"
@@ -167,43 +184,110 @@ def format_item_diff(item: UniqueItem, diff: ExplicitModDiff) -> str:
         lines.append(f"  Before: {_format_stats(change.previous_stats)}")
         lines.append(f"  After: {_format_stats(change.current_stats)}")
 
-    return "\n".join(lines)
+    return lines
+
+ReportEntry = ItemComparison | tuple[UniqueItem, ModDiff]
+
+
+def _format_group_lines(entry: ItemComparison) -> list[str]:
+    lines: list[str] = []
+
+    for label, diff in (
+        ("Explicit", entry.explicit_diff),
+        ("Implicit", entry.implicit_diff),
+    ):
+        if diff.has_changes:
+            lines.append(f"{label} modifiers:")
+            lines.extend(_format_modifier_lines(diff))
+
+    if (
+    entry.implicit_diff.has_changes
+    or entry.requires_implicit_review
+    or isinstance(entry, BaseMigrationReview)
+    ):
+        label = entry.implicit_id_verdict.value.replace("_", " ").capitalize()
+        lines.append(f"Base implicit IDs: {label}")
+
+    return lines
 
 def format_patch_details(
-        comparisons: tuple[tuple[UniqueItem, ExplicitModDiff], ...],
+    comparisons: tuple[ReportEntry, ...],
 ) -> str:
-    changed = [
-        (item, diff)
-        for item, diff in comparisons
-        if diff.has_changes
-    ]
+    changed: list[tuple[str, str, str]] = []
 
-    changed.sort(
-        key=lambda pair: (
-            pair[0].name.casefold(),
-            pair[0].base_type.casefold(),
-        )
-    )
+    for entry in comparisons:
+        if isinstance(entry, ItemComparison):
+            if not (entry.has_changes or entry.requires_implicit_review):
+                continue
+
+            item = entry.current
+            heading = f"{item.name} ({item.base_type})"
+            detail = "\n".join([
+                heading,
+                *_format_group_lines(entry),
+            ])
+        else:
+            item, diff = entry
+
+            if not diff.has_changes:
+                continue
+
+            detail = format_item_diff(item, diff)
+
+        changed.append((
+            item.name.casefold(),
+            item.base_type.casefold(),
+            detail,
+        ))
+
+    changed.sort(key=lambda row: row[:2])
 
     return "\n\n".join(
-        format_item_diff(item, diff)
-        for item, diff in changed
+        detail for _, _, detail in changed
+    )
+
+def _change_count(diff: ModDiff) -> int:
+    return (
+        len(diff.removed_ids)
+        + len(diff.added_ids)
+        + len(diff.range_changed_ids)
+        + len(diff.stat_changed_ids)
     )
 
 def format_patch_summary(
-    comparisons: tuple[tuple[UniqueItem, ExplicitModDiff], ...],
+    comparisons: tuple[ReportEntry, ...],
     *,
     previous_league: str,
     current_league: str,
+    migration_reviews: tuple[BaseMigrationReview, ...] = (),
 ) -> str:
-    compared = len(comparisons)
-    changed = sum(diff.has_changes for _, diff in comparisons)
+    entries = comparisons + migration_reviews
+
+    explicit: list[ModDiff] = []
+    implicit: list[ModDiff] = []
+    changed = 0
+    implicit_reviews = 0
+
+    for entry in entries:
+        if isinstance(entry, ItemComparison):
+            explicit.append(entry.explicit_diff)
+            implicit.append(entry.implicit_diff)
+            changed += entry.has_changes
+            implicit_reviews += entry.requires_implicit_review
+        else:
+            _, diff = entry
+            explicit.append(diff)
+            changed += diff.has_changes
+
+    compared = len(entries)
     unchanged = compared - changed
 
-    removed = sum(len(diff.removed_ids) for _, diff in comparisons)
-    added = sum(len(diff.added_ids) for _, diff in comparisons)
-    ranges = sum(len(diff.range_changed_ids) for _, diff in comparisons)
-    stats = sum(len(diff.stat_changed_ids) for _, diff in comparisons)
+    diffs = explicit + implicit
+
+    removed = sum(len(diff.removed_ids) for diff in diffs)
+    added = sum(len(diff.added_ids) for diff in diffs)
+    ranges = sum(len(diff.range_changed_ids) for diff in diffs)
+    stats = sum(len(diff.stat_changed_ids) for diff in diffs)
 
     total_changes = removed + added + ranges + stats
 
@@ -214,14 +298,24 @@ def format_patch_summary(
         f"Items compared: {compared}",
         f"Items changed: {changed}",
         f"Items unchanged: {unchanged}",
+        f"Items requiring implicit review: {implicit_reviews}"
         "",
         f"Modifiers removed: {removed}",
         f"Modifiers added: {added}",
         f"Modifier ranges changed: {ranges}",
         f"Modifier stat IDs changed: {stats}",
         "",
-        f"Total modifier changes: {total_changes}",
     ]
+
+    if implicit:
+        lines.append(
+            f"Explicit modifier changes: {sum(map(_change_count, explicit))}"
+        )
+        lines.append(
+            f"Implicit modifier changes: {sum(map(_change_count, implicit))}"
+        )
+
+    lines.append(f"Total modifier changes: {total_changes}")
 
     return "\n".join(lines)
 
@@ -234,6 +328,12 @@ SKIP_REASON_LABELS = {
     PatchSkipReason.AMBIGUOUS_PREVIOUS: "Ambiguous previous identity",
 }
 
+def _format_block_heading(block: UniqueBlock) -> str:
+    location = f"line {block.start_line}"
+    if block.source_path is not None:
+        location = f"{block.source_path.name}, {location}"
+    return f"{block.name} ({location})"
+
 def format_skipped_blocks(skipped: tuple[SkippedPatchBlock, ...]) -> str:
     if not skipped:
         return ""
@@ -243,13 +343,7 @@ def format_skipped_blocks(skipped: tuple[SkippedPatchBlock, ...]) -> str:
     }
 
     for entry in skipped:
-        block = entry.block
-        location = f"line {block.start_line}"
-
-        if block.source_path is not None:
-            location = f"{block.source_path.name}, {location}"
-
-        groups[entry.reason].append(f"  {block.name} ({location})")
+        groups[entry.reason].append(f"  {_format_block_heading(entry.block)}")
 
     lines = [f"Skipped items: {len(skipped)}"]
     for reason, entries in groups.items():
@@ -258,21 +352,64 @@ def format_skipped_blocks(skipped: tuple[SkippedPatchBlock, ...]) -> str:
 
     return "\n".join(lines)
 
+def format_migration_reviews(
+        reviews: tuple[BaseMigrationReview, ...],
+) -> str:
+    if not reviews:
+        return ""
+
+    lines = [f"Base migrations requiring review: {len(reviews)}"]
+
+    for review in sorted(reviews, key=lambda r: r.block.name.casefold()):
+        lines.append("")
+        lines.append(_format_block_heading(review.block))
+        lines.append(
+            f"Base: {review.previous.base_type} -> {review.current.base_type}"
+        )
+        group_lines = _format_group_lines(review)
+
+        if not review.explicit_diff.has_changes and not review.implicit_diff.has_changes:
+            lines.append("No explicit modifier changes.")
+
+        lines.extend(group_lines)
+
+    return "\n".join(lines)
+
 def format_patch_report(
-    comparisons: tuple[tuple[UniqueItem, ExplicitModDiff], ...],
+    comparisons: tuple[ReportEntry, ...],
     *,
     previous_league: str,
     current_league: str,
     skipped: tuple[SkippedPatchBlock, ...] = (),
+    migration_reviews: tuple[BaseMigrationReview, ...] = (),
 ) -> str:
     summary = format_patch_summary(
         comparisons,
         previous_league=previous_league,
         current_league=current_league,
+        migration_reviews=migration_reviews,
     )
     sections = (
         summary,
+        format_migration_reviews(migration_reviews),
         format_skipped_blocks(skipped),
         format_patch_details(comparisons),
     )
     return "\n\n".join(section for section in sections if section)
+
+def format_version_previews(
+    comparisons: tuple[ItemComparison, ...],
+) -> str:
+    previews: list[str] = []
+
+    for pair in comparisons:
+        if pair.version_preview is not None:
+            previews.append("\n".join((
+                _format_block_heading(pair.block),
+                *pair.version_preview,
+            )))
+
+    return "\n\n".join([
+        f"Version previews: {len(previews)}",
+        *previews,
+    ])

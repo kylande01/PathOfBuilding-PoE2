@@ -11,6 +11,23 @@ class ModMatchStatus(Enum):
     UNRESOLVED = "unresolved"
     AMBIGUOUS = "ambiguous"
 
+class RangeVerdict(Enum):
+    CONFIRMED = "confirmed"
+    UNCHANGED = "unchanged"
+    REVIEW = "review"
+
+class ImplicitVerdict(Enum):
+    CHARM_SLOT_REVIEW = "charm_slot_review"
+    MATCH = "match"
+    MISMATCH = "mismatch"
+    UNKNOWN = "unknown"
+
+class ImplicitResolution(Enum):
+    UNRESOLVED = "unresolved"
+    KEEP_LUA = "keep_lua"
+    USE_JSON = "use_json"
+    USE_BINARY = "use_binary"
+
 class PatchSkipReason(Enum):
     MISSING_CURRENT_NAME = "missing_current_name"
     CURRENT_BASE_MISMATCH = "current_base_mismatch"
@@ -20,18 +37,21 @@ class PatchSkipReason(Enum):
     AMBIGUOUS_PREVIOUS = "ambiguous_previous"
 
 @dataclass(frozen=True)
+class ModCatalog:
+    texts: dict[str, tuple[str, ...]]
+    desecrated_ids: frozenset[str]
+
+@dataclass(frozen=True)
 class ModStat:
     stat_id: str
     minimum: float
     maximum: float
-
 
 @dataclass(frozen=True)
 class UniqueMod:
     mod_group: str
     mod_id: str
     stats: tuple[ModStat, ...]
-
 
 @dataclass(frozen=True)
 class UniqueItem:
@@ -47,7 +67,7 @@ class ModStatChange:
     current_stats: tuple[ModStat, ...]
 
 @dataclass(frozen=True)
-class ExplicitModDiff:
+class ModDiff:
     removed_ids: frozenset[str]
     added_ids: frozenset[str]
     retained_ids: frozenset[str]
@@ -84,6 +104,7 @@ class ModOccurrence:
     id_end_index: int
     variant_numbers: tuple[int, ...]
     version_numbers: tuple[int, ...] = ()
+    mod_group: str = "explicit"
 
 
 @dataclass(frozen=True)
@@ -103,14 +124,56 @@ class SkippedPatchBlock:
     block: UniqueBlock
     reason: PatchSkipReason
 
+@dataclass(frozen=True)
+class ItemComparison:
+    block: UniqueBlock
+    previous: UniqueItem
+    current: UniqueItem
+    explicit_diff: ModDiff
+    implicit_diff: ModDiff
+    implicit_id_verdict: ImplicitVerdict = ImplicitVerdict.UNKNOWN
+    version_preview: tuple[str, ...] | None = None
+    base_implicit_ids: tuple[str, ...] | None = None
+
+    @property
+    def has_changes(self) -> bool:
+        return (
+            self.previous.base_type != self.current.base_type
+            or self.explicit_diff.has_changes
+            or self.implicit_diff.has_changes
+        )
+    @property
+    def requires_implicit_review(self) -> bool:
+        return self.implicit_id_verdict in (
+            ImplicitVerdict.MISMATCH,
+            ImplicitVerdict.CHARM_SLOT_REVIEW,
+            ImplicitVerdict.UNKNOWN,
+        )
+
+@dataclass(frozen=True)
+class BaseMigrationReview(ItemComparison):
+    @property
+    def diff(self) -> ModDiff:
+        """Keep the existing report's explicit-only view"""
+        return self.explicit_diff
 
 @dataclass(frozen=True)
 class PatchAnalysis:
-    comparisons: tuple[tuple[UniqueItem, ExplicitModDiff], ...]
+    exact_matches: tuple[ItemComparison, ...]
     skipped: tuple[SkippedPatchBlock, ...]
+    migration_reviews: tuple[BaseMigrationReview, ...]
+
+    @property
+    def comparisons(self) -> tuple[tuple[UniqueItem, ModDiff], ...]:
+        """Keep the existing report's explicit-only view"""
+        return tuple(
+            (match.current, match.explicit_diff)
+            for match in self.exact_matches
+        )
 
 @dataclass(frozen=True)
 class PatchWorkflowResult:
     previous_league: str
     current_league: str
     analysis: PatchAnalysis
+    reviewed_blocks: tuple[BlockAnalysis, ...] = ()

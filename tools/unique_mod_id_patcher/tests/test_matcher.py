@@ -471,6 +471,274 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(analyses[1].unique_candidates, ())
         self.assertEqual(analyses[1].mod_matches, ())
 
+    def test_group_eligibility_keeps_matching_targets(self) -> None:
+        block = UniqueBlock(
+            name="Example Boots",
+            start_line=1,
+            lines=(
+                "Example Boots",
+                "Iron Greaves",
+                "Implicits: 1",
+                "OldImplicit",
+                "OldExplicit",
+            ),
+            variants=(),
+        )
+
+        item = UniqueItem(
+            block.name, "Iron Greaves", False,
+            (
+                UniqueMod("explicit", "NewExplicit", ()),
+                UniqueMod("implicit", "NewImplicit", ()),
+            ),
+        )
+
+        text = ("15% increased Movement Speed",)
+
+        texts = {
+            "OldImplicit": text,
+            "OldExplicit": text,
+            "NewImplicit": text,
+            "NewExplicit": text,
+        }
+
+        matches = match_block_mods(block, item, texts)
+
+        self.assertEqual(
+            [(m.occurrence.mod_id, m.candidate_ids) for m in matches],
+            [
+                ("OldImplicit", ("NewImplicit",)),
+                ("OldExplicit", ("NewExplicit",)),
+            ],
+        )
+
+    def test_group_eligibility_rejects_wrong_group(self) -> None:
+        block = UniqueBlock(
+            "Example Boots", 1,
+            ("Example Boots", "Iron Greaves", "OldMod"),
+            (),
+        )
+
+        item = UniqueItem(
+            block.name, "Iron Greaves", False,
+            (UniqueMod("implicit", "NewMod", ()),),
+        )
+
+        text = ("15% increased Movement Speed",)
+
+        matches = match_block_mods(
+            block,
+            item,
+            {"OldMod": text, "NewMod": text},
+        )
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(
+            matches[0].status,
+            ModMatchStatus.UNRESOLVED,
+        )
+        self.assertEqual(matches[0].candidate_ids, ())
+
+    def test_inherited_implicit_goregirdle(self) -> None:
+        mod_id = "BeltImplicitPhysicalDamageReductionRating1"
+        armour = "+(140-180) to Armour"
+
+        block = UniqueBlock(
+            name="Goregirdle",
+            start_line=74,
+            lines=(
+                "Goregirdle",
+                "Plate Belt",
+                "League: Dawn of the Hunt",
+                "Variant: Pre 0.5.0",
+                "Variant: Current",
+                "{variant:2}" + mod_id,
+                "{variant:1}" + mod_id + "[100,140]",
+            ),
+            variants=("Pre 0.5.0", "Current"),
+        )
+
+        item = UniqueItem(
+            block.name, "Plate Belt", False,
+            (UniqueMod("implicit", mod_id, ()),),
+        )
+
+        matches = match_block_mods(
+            block,
+            item,
+            {mod_id: (armour,)},
+            base_implicit_lines=(armour, "Has (1-3) Charm Slot"),
+        )
+
+        self.assertEqual(len(matches), 1)
+        match = matches[0]
+
+        self.assertEqual(match.status, ModMatchStatus.ALREADY_CURRENT)
+        self.assertEqual(match.occurrence.mod_group, "implicit")
+        self.assertEqual(match.occurrence.line_number, 79)
+        self.assertEqual(
+            match.occurrence.raw_line,
+            "{variant:2}" + mod_id,
+        )
+
+    def test_inherited_implicit_without_base_evidence(self) -> None:
+        block = UniqueBlock(
+            name="Example Belt",
+            start_line=1,
+            lines=(
+                "Example Belt",
+                "Plate Belt",
+                "Version: Current",
+                "{version:1}ArmourMod",
+            ),
+            versions=("Current",),
+            variants=(),
+        )
+
+        item = UniqueItem(
+            block.name, "Plate Belt", False,
+            (
+                UniqueMod("implicit", "ArmourMod", ()),
+                UniqueMod("explicit", "OtherMod", ()),
+            ),
+        )
+
+        text = ("+(140-180) to Armour",)
+
+        texts = {
+            "ArmourMod": text,
+            "OtherMod": text,
+        }
+
+        matches = match_block_mods(block, item, texts)
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(
+            matches[0].status,
+            ModMatchStatus.UNRESOLVED,
+        )
+        self.assertEqual(matches[0].candidate_ids, ())
+
+    def test_missing_text_recognizes_current_id(self) -> None:
+        skill_id = "UniqueMistRavenCompanionSkill1"
+
+        block = UniqueBlock(
+            name="The Auspex",
+            start_line=1,
+            lines=("The Auspex", "Exquisite Vest", skill_id),
+            variants=(),
+        )
+
+        item = UniqueItem(
+            block.name, "Exquisite Vest", False,
+            (UniqueMod("explicit", skill_id, ()),),
+        )
+
+        matches = match_block_mods(block, item, mod_texts={})
+
+        self.assertEqual(len(matches), 1)
+        match = matches[0]
+
+        self.assertEqual(match.occurrence.mod_id, skill_id)
+        self.assertEqual(match.status, ModMatchStatus.ALREADY_CURRENT)
+        self.assertEqual(match.candidate_ids, (skill_id,))
+
+    def test_missing_text_cannot_justify_replacement(self) -> None:
+        block = UniqueBlock(
+            name="Example Vest",
+            start_line=1,
+            lines=("Example Vest", "Exquisite Vest", "OldSkill"),
+            variants=(),
+        )
+
+        item = UniqueItem(
+            block.name, "Exquisite Vest", False,
+            (UniqueMod("explicit", "NewSkill", ()),),
+        )
+
+        texts = {
+            "OldSkill": (),
+            "NewSkill": (),
+        }
+
+        matches = match_block_mods(block, item, texts)
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(
+            matches[0].status,
+            ModMatchStatus.UNRESOLVED,
+        )
+        self.assertEqual(matches[0].candidate_ids, ())
+
+    def test_granted_skill_confirms_desecrated_id(self) -> None:
+        skill_id = "UniqueKulemakHisScatteringCalamity_1"
+
+        block = UniqueBlock(
+            name="The Unborn Lich",
+            start_line=1,
+            lines=(
+                "The Unborn Lich",
+                "Ravenous Staff",
+                "Variant: His Scattering Calamity",
+                "{variant:1}" + skill_id,
+            ),
+            variants=("His Scattering Calamity",),
+        )
+
+        item = UniqueItem(
+            block.name, "Ravenous Staff", False,
+            (UniqueMod("desecrated", skill_id, ()),),
+        )
+
+        matches = match_block_mods(
+            block,
+            item,
+            mod_texts={},
+            granted_skill_ids=frozenset({skill_id}),
+        )
+
+        self.assertEqual(len(matches), 1)
+        match = matches[0]
+
+        self.assertEqual(match.status, ModMatchStatus.ALREADY_CURRENT)
+        self.assertEqual(match.occurrence.mod_group, "desecrated")
+        self.assertEqual(match.occurrence.variant_numbers, (1,))
+        self.assertEqual(match.candidate_ids, (skill_id,))
+
+    def test_granted_skill_missing_from_json_stays_unresolved(self) -> None:
+        skill_id = "UniqueKulemakHisDarkHorizon_1"
+
+        block = UniqueBlock(
+            name="The Unborn Lich",
+            start_line=1,
+            lines=(
+                "The Unborn Lich",
+                "Ravenous Staff",
+                "Variant: His Dark Horizon",
+                "{variant:1}" + skill_id,
+            ),
+            variants=("His Dark Horizon",),
+        )
+
+        item = UniqueItem(
+            block.name, "Ravenous Staff", False, ()
+        )
+
+        matches = match_block_mods(
+            block,
+            item,
+            mod_texts={},
+            granted_skill_ids=frozenset({skill_id}),
+        )
+
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].occurrence.mod_id, skill_id)
+        self.assertEqual(
+            matches[0].status,
+            ModMatchStatus.UNRESOLVED,
+        )
+        self.assertEqual(matches[0].candidate_ids, ())
+
 
 if __name__ == "__main__":
     unittest.main()

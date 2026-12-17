@@ -314,5 +314,64 @@ class UniqueLuaLoaderTests(unittest.TestCase):
             ("Titan Greaves",),
         )
 
+    def test_mod_group_preserves_both_variants(self) -> None:
+        block = UniqueBlock(
+            name="Sculpted Suffering",
+            start_line=96,
+            variants=("Pre 0.3.0", "Current"),
+            lines=(
+                "Sculpted Suffering",
+                "Warpick",
+                "Variant: Pre 0.3.0",
+                "Variant: Current",
+                "League: Dawn of the Hunt",
+                "Implicits: 2",
+                "{variant:1}MaceImplicitCriticalMultiplier1[10,15]",
+                "{variant:2}MaceImplicitCriticalMultiplier1",
+                "UniqueLocalAddedPhysicalDamage18",
+            ),
+        )
+
+        mods = find_mod_occurrences(
+            block,
+            {
+                "MaceImplicitCriticalMultiplier1",
+                "UniqueLocalAddedPhysicalDamage18",
+            },
+        )
+
+        self.assertEqual(
+            [(m.line_number, m.variant_numbers, m.mod_group) for m in mods],
+            [
+                (102, (1,), "implicit"),
+                (103, (2,), "implicit"),
+                (104, (), "explicit"),
+            ],
+        )
+
+    def test_mod_group_counts_unrecognized_lines(self) -> None:
+        block = UniqueBlock(
+            name="Example Helmet",
+            start_line=1,
+            variants=(),
+            lines=(
+                "Example Helmet",
+                "Iron Crown",
+                "Base Implicits: false",
+                "Implicits: 3",
+                "Grants Skill: Level 10 Example",
+                "UnknownMod",
+                "FirstMod",
+                "SecondMod",
+            ),
+        )
+
+        mods = find_mod_occurrences(block, {"FirstMod", "SecondMod"})
+
+        self.assertEqual(
+            [(m.mod_id, m.mod_group) for m in mods],
+            [("FirstMod", "implicit"), ("SecondMod", "explicit")],
+        )
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,12 @@
+from datetime import datetime
 from pathlib import Path
+from difflib import unified_diff
+from tkinter import simpledialog
+from .version_planner import preview_implicit_version
+from collections.abc import Callable
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
 
 from .gui_model import (
     ALL_RESULTS,
@@ -12,14 +18,22 @@ from .gui_model import (
     TARGET_IN_USE,
     ResultRow,
     build_result_rows,
+    build_version_rows,
     collect_selected_replacements,
 )
 from .patcher import (
     apply_mod_match_to_line,
     write_mod_matches_to_file,
+    write_version_batch,
 )
-from .report import format_analysis_summary
-from .workflow import analyze_files
+from .models import BaseMigrationReview, ImplicitResolution
+from .report import (
+    format_analysis_summary,
+    format_migration_reviews,
+    format_patch_details,
+    format_patch_report,
+)
+from .workflow import analyze_files, analyze_patch_files
 
 
 FILTER_VALUES = (
@@ -51,6 +65,7 @@ class UniqueModIdPatcherApp:
         self.root.minsize(920, 620)
 
         repository_root = _repository_root()
+        self.previous_dataset_path = tk.StringVar()
         self.dataset_path = tk.StringVar(
             value=_existing_path(repository_root / "uniques.json")
         )
@@ -117,7 +132,7 @@ class UniqueModIdPatcherApp:
         self._add_path_row(
             input_frame,
             row=0,
-            label="Authoritative JSON",
+            label="Current JSON",
             variable=self.dataset_path,
             browse_command=lambda: self._browse_for_file(
                 self.dataset_path,
@@ -148,9 +163,21 @@ class UniqueModIdPatcherApp:
             ),
         )
 
+        self._add_path_row(
+            input_frame,
+            row=3,
+            label="Previous JSON",
+            variable=self.previous_dataset_path,
+            browse_command=lambda: self._browse_for_file(
+                self.previous_dataset_path,
+                "Choose previous uniques.json",
+                (("JSON files", "*.json"), ("All files", "*.*")),
+            ),
+        )
+
         action_frame = ttk.Frame(main_frame, padding=(0, 10, 0, 10))
         action_frame.grid(row=1, column=0, sticky="ew")
-        action_frame.columnconfigure(2, weight=1)
+        action_frame.columnconfigure(3, weight=1)
 
         ttk.Button(
             action_frame,
@@ -165,12 +192,17 @@ class UniqueModIdPatcherApp:
             state="disabled",
         )
         self.apply_button.grid(row=0, column=1)
+        ttk.Button(
+            action_frame,
+            text="Compare patches",
+            command=self._compare_patches,
+        ).grid(row=0, column=2, padx=(8, 0))
 
         ttk.Label(
             action_frame,
             textvariable=self.status_text,
             anchor="e",
-        ).grid(row=0, column=2, sticky="ew")
+        ).grid(row=0, column=3, sticky="ew")
 
         workspace = ttk.Panedwindow(
             main_frame,
@@ -373,7 +405,7 @@ class UniqueModIdPatcherApp:
         row: int,
         label: str,
         variable: tk.StringVar,
-        browse_command: object,
+        browse_command: Callable[[], None]
     ) -> None:
         ttk.Label(parent, text=label, width=20).grid(
             row=row,
@@ -472,6 +504,461 @@ class UniqueModIdPatcherApp:
             f"Analyzed {unique_lua_path.name}"
         )
         self._refresh_result_tree()
+
+    def _compare_patches(self) -> None:
+        try:
+            previous = self._validated_path(
+                self.previous_dataset_path, "Previous JSON"
+            )
+            current = self._validated_path(
+                self.dataset_path, "Current JSON"
+            )
+            mod_text = self._validated_path(
+                self.mod_text_path, "Mod text resolver"
+            )
+            unique_lua = self._validated_path(
+                self.unique_lua_path, "Unique export"
+            )
+
+            result = analyze_patch_files(
+                previous_path=previous,
+                current_path=current,
+                unique_lua_paths=(unique_lua,),
+                mod_text_path=mod_text,
+            )
+
+            report = format_patch_report(
+                result.analysis.exact_matches,
+                previous_league=result.previous_league,
+                current_league=result.current_league,
+                skipped=result.analysis.skipped,
+                migration_reviews=result.analysis.migration_reviews,
+            )
+
+        except Exception as error:
+            self.status_text.set("Comparison failed")
+            messagebox.showerror(
+                "Comparison failed",
+                str(error),
+                parent=self.root,
+            )
+            return
+
+        self.status_text.set("Comparison complete")
+        window = tk.Toplevel(self.root)
+        window.title(f"Patch comparison - {unique_lua.name}")
+        window.geometry("900x650")
+
+        notebook = ttk.Notebook(window)
+        notebook.pack(fill="both", expand=True)
+
+        report_tab = ttk.Frame(notebook)
+        review_tab = ttk.Frame(notebook)
+
+        notebook.add(report_tab, text="Full Report")
+        notebook.add(review_tab, text="Item Review")
+
+        viewer = ScrolledText(
+            report_tab, wrap="word", padx=12, pady=12
+        )
+        viewer.pack(fill="both", expand=True)
+        viewer.insert("1.0", report)
+        review_rows = build_version_rows(result.analysis)
+        review_by_key = {row.key: row for row in review_rows}
+        lua_by_block = {
+            analysis.block: analysis
+            for analysis in result.reviewed_blocks
+        }
+
+        review_tab.columnconfigure(0, weight=1)
+        review_tab.rowconfigure(0, weight=1)
+
+        review_tree = ttk.Treeview(
+            review_tab,
+            columns=("name", "base", "implicit", "changes"),
+            show="headings",
+            selectmode="browse",
+        )
+
+        for column, heading, width in (
+            ("name", "Unique Item", 240),
+            ("base", "Base Type", 200),
+            ("implicit", "Implicit Status", 160),
+            ("changes", "Patch Changes", 120),
+        ):
+            review_tree.heading(column, text=heading)
+            review_tree.column(column, width=width, anchor="w")
+
+        scrollbar = ttk.Scrollbar(
+            review_tab,
+            orient="vertical",
+            command=review_tree.yview,
+        )
+        review_tree.configure(yscrollcommand=scrollbar.set)
+
+        review_tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+        for row in review_rows:
+            item = row.pair.current
+
+            review_tree.insert(
+                "",
+                "end",
+                iid=row.key,
+                values=(
+                    item.name,
+                    item.base_type,
+                    row.implicit_status,
+                    "Yes" if row.pair.has_changes else "No",
+                ),
+            )
+        viewer.configure(state="disabled")
+        details = ScrolledText(review_tab, height=12, wrap="word")
+        details.grid(row=2, column=0, columnspan=2, sticky="ew")
+        details.configure(state="disabled")
+
+        def show_review_detail(_event: object) -> None:
+            selected = review_tree.selection()
+            if not selected:
+                return
+
+            pair = review_by_key[selected[0]].pair
+
+            if isinstance(pair, BaseMigrationReview):
+                text = format_migration_reviews((pair,))
+            else:
+                text = format_patch_details((pair,))
+
+            lua_analysis = lua_by_block.get(pair.block)
+
+            if lua_analysis is None:
+                lua_ids = "Unavailable"
+            else:
+                ids = [
+                    match.occurrence.mod_id
+                    for match in lua_analysis.mod_matches
+                    if match.occurrence.mod_group == "implicit"
+                ]
+                lua_ids = ", ".join(ids) or "None listed"
+
+            text += f"\nLua implicits: {lua_ids}"
+
+            for label, item in (
+                
+                ("Previous", pair.previous),
+                ("Current", pair.current),
+            ):
+                ids = [
+                    m.mod_id for m in item.mods
+                    if m.mod_group == "implicit"
+                ]
+                text += f"\n{label} JSON implicits: {', '.join(ids) or 'None'}"
+
+            details.configure(state="normal")
+            if pair.base_implicit_ids is None:
+                binary_ids = "Unavailable"
+            else:
+                binary_ids = ", ".join(pair.base_implicit_ids) or "None"
+
+            text += f"\nBinary base implicits: {binary_ids}"
+            details.delete("1.0", "end")
+            details.insert("1.0", text)
+            details.configure(state="disabled")
+
+        review_tree.bind("<<TreeviewSelect>>", show_review_detail)
+
+        filter_frame = ttk.Frame(review_tab)
+        filter_frame.grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=6
+        )
+
+        review_filter = tk.StringVar(value="All")
+
+        ttk.Label(
+            filter_frame, text="Implicit status:"
+        ).pack(side="left", padx=6)
+
+        filter_box = ttk.Combobox(
+            filter_frame,
+            textvariable=review_filter,
+            values=(
+                "All",
+                "Match",
+                "Mismatch",
+                "Charm slot review",
+                "Unknown",
+            ),
+            state="readonly",
+            width=22,
+        )
+        filter_box.pack(side="left")
+
+        review_search = tk.StringVar()
+
+        ttk.Label(
+            filter_frame, text="Search:"
+        ).pack(side="left", padx=6)
+
+        ttk.Entry(
+            filter_frame,
+            textvariable=review_search,
+        ).pack(side="left", fill="x", expand=True, padx=6)
+
+        decisions: dict[str, ImplicitResolution] = {}
+        approved: dict[str, tuple[str, tuple[str, ...]]] = {}
+        approval_text = tk.StringVar(value="Approved: 0")
+
+        def update_approval_count() -> None:
+            approval_text.set(f"Approved: {len(approved)}")
+            apply_button.configure(
+                state="normal" if approved else "disabled"
+            )
+
+        labels = {
+            ImplicitResolution.UNRESOLVED: "Unresolved",
+            ImplicitResolution.KEEP_LUA: "Keep Lua",
+            ImplicitResolution.USE_JSON: "Use JSON",
+            ImplicitResolution.USE_BINARY: "Use binary",
+        }
+
+        ttk.Label(
+            filter_frame, text="Resolution:"
+        ).pack(side="left", padx=6)
+
+        choice = ttk.Combobox(
+            filter_frame, state="disabled", width=15
+        )
+        choice.pack(side="left")
+
+        def load_choice(_event: object) -> None:
+            selected = review_tree.selection()
+            row = review_by_key[selected[0]] if selected else None
+
+            if not row or not row.resolution_options:
+                choice.set("")
+                choice.configure(state="disabled", values=())
+                return
+
+            choice.configure(
+                state="readonly",
+                values=[labels[opt] for opt in row.resolution_options],
+            )
+            choice.set(
+                labels[decisions.get(
+                    row.key, ImplicitResolution.UNRESOLVED
+                )]
+            )
+
+        def save_choice(_event: object) -> None:
+            selected = review_tree.selection()
+
+            if selected:
+                row = review_by_key[selected[0]]
+
+                for opt in row.resolution_options:
+                    if labels[opt] == choice.get():
+                        if decisions.get(row.key) != opt:
+                            approved.pop(row.key, None)
+                            update_approval_count()
+
+                        decisions[row.key] = opt
+                        break
+
+        review_tree.bind("<<TreeviewSelect>>", load_choice, add="+")
+        choice.bind("<<ComboboxSelected>>", save_choice)
+
+        def show_preview() -> None:
+            selected = review_tree.selection()
+            if not selected:
+                return
+
+            key = selected[0]
+            pair = review_by_key[key].pair
+            resolution = decisions.get(
+                key, ImplicitResolution.UNRESOLVED
+            )
+
+            if resolution not in (
+                ImplicitResolution.USE_JSON,
+                ImplicitResolution.USE_BINARY,
+            ):
+                messagebox.showinfo(
+                    "Preview",
+                    "Choose Use JSON or Use binary first.",
+                    parent=window,
+                )
+                return
+
+            patch = simpledialog.askstring(
+                "Change patch",
+                f"When did the implicit change for "
+                f"{pair.current.name}? (e.g. 0.4.0)",
+                parent=window,
+            )
+
+            if patch is None:
+                return
+
+            preview = preview_implicit_version(
+                pair, resolution, patch.strip()
+            )
+
+            if preview is None:
+                messagebox.showinfo(
+                    "No preview",
+                    "Check the patch number. The IDs may already match, "
+                    "or this item may need manual editing.",
+                    parent=window,
+                )
+                return
+
+            popup = tk.Toplevel(window)
+            popup.title(f"Implicit preview - {pair.current.name}")
+
+            output = ScrolledText(
+                popup, width=90, height=25, wrap="none"
+            )
+            output.pack(fill="both", expand=True)
+
+            output.insert(
+                "1.0",
+                "\n".join(unified_diff(
+                    pair.block.lines,
+                    preview,
+                    "Existing Lua",
+                    "Proposed Lua",
+                    lineterm="",
+                )),
+            )
+            output.configure(state="disabled")
+            popup.transient(window)
+            popup.grab_set()
+
+            def approve_preview() -> None:
+                approved[key] = (patch.strip(), preview)
+                update_approval_count()
+                popup.destroy()
+
+            ttk.Button(
+                popup,
+                text="Approve preview",
+                command=approve_preview,
+            ).pack(pady=8)
+
+        ttk.Button(
+            filter_frame,
+            text="Preview",
+            command=show_preview,
+        ).pack(side="left", padx=6)
+
+        ttk.Label(
+            filter_frame,
+            textvariable=approval_text,
+        ).pack(side="left", padx=6)
+
+        def apply_approved() -> None:
+            if not approved:
+                return
+
+            edits = []
+            items = []
+
+            for key, (patch, preview) in approved.items():
+                block = review_by_key[key].pair.block
+                edits.append((block, preview))
+                items.append(f"{block.name} (Pre {patch})")
+
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            backup = (
+                _repository_root()
+                / "Builds"
+                / "unique-backups"
+                / stamp
+            )
+
+            if not messagebox.askyesno(
+                "Apply approved previews?",
+                f"Update {unique_lua.absolute()}?\n\n"
+                + "\n".join(items)
+                + f"\n\nBackup folder:\n{backup}",
+                parent=window,
+                default="no",
+            ):
+                return
+
+            try:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                written = write_version_batch(tuple(edits), backup)
+            except (OSError, ValueError, RuntimeError) as error:
+                messagebox.showerror(
+                    "Apply failed", str(error), parent=window
+                )
+                return
+
+            if written:
+                if (
+                    self.analyzed_paths
+                    and self.analyzed_paths[2] == unique_lua.resolve()
+                ):
+                    self.analyzed_paths = None
+                    self.apply_button.configure(state="disabled")
+
+                self.status_text.set(
+                    f"Updated {unique_lua.name}. Analyze again."
+                )
+                window.destroy()
+
+                messagebox.showinfo(
+                    "Changes saved",
+                    f"Backup:\n{backup / unique_lua.name}",
+                    parent=self.root,
+                )
+
+        apply_button = ttk.Button(
+            review_tab,
+            text="Apply approved",
+            command=apply_approved,
+            state="disabled",
+        )
+        apply_button.grid(
+            row=3, column=0, columnspan=2,
+            sticky="e", pady=6,
+        )
+
+        def refresh_review_rows(*_args: object) -> None:
+            selected_filter = review_filter.get()
+            query = review_search.get().strip().casefold()
+
+            visible = [
+                row.key
+                for row in review_rows
+                if (
+                    selected_filter == "All"
+                    or row.implicit_status == selected_filter
+                )
+                and (
+                    query in row.pair.current.name.casefold()
+                    or query in row.pair.current.base_type.casefold()
+                )
+            ]
+
+            review_tree.set_children("", *visible)
+
+            if visible:
+                review_tree.selection_set(visible[0])
+                review_tree.see(visible[0])
+            else:
+                review_tree.selection_remove(
+                    *review_tree.selection()
+                )
+                details.configure(state="normal")
+                details.delete("1.0", "end")
+                details.configure(state="disabled")
+
+        review_search.trace_add("write", refresh_review_rows)
+        review_filter.trace_add("write", refresh_review_rows)
+        refresh_review_rows()
 
     def _mark_analysis_stale(self, *_arguments: object) -> None:
         if self.analyzed_paths is None:

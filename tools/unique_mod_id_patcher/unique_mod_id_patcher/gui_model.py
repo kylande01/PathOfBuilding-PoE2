@@ -1,6 +1,16 @@
 from dataclasses import dataclass
 
-from .models import BlockAnalysis, ModMatch, ModMatchStatus
+from .models import (
+    BaseMigrationReview,
+    BlockAnalysis,
+    ImplicitResolution,
+    ImplicitVerdict,
+    ItemComparison,
+    ModMatch,
+    ModMatchStatus,
+    PatchAnalysis,
+)
+from .patcher import VersionEdit
 
 
 ALL_RESULTS = "All results"
@@ -130,4 +140,71 @@ def collect_selected_replacements(
             and row.is_patchable
             and row.match is not None
         )
+    )
+
+
+@dataclass(frozen=True)
+class VersionRow:
+    pair: ItemComparison
+
+    @property
+    def key(self) -> str:
+        block = self.pair.block
+        return f"version:{block.source_path}:{block.start_line}"
+    @property
+    def implicit_status(self) -> str:
+        return {
+            ImplicitVerdict.MATCH: "Match",
+            ImplicitVerdict.MISMATCH: "Mismatch",
+            ImplicitVerdict.CHARM_SLOT_REVIEW: "Charm slot review",
+            ImplicitVerdict.UNKNOWN: "Unknown",
+        }[self.pair.implicit_id_verdict]
+    @property
+    def resolution_options(self) -> tuple[ImplicitResolution, ...]:
+        if not (
+            self.pair.requires_implicit_review
+            or self.pair.implicit_diff.has_changes
+        ):
+            return ()
+
+        options = [
+            ImplicitResolution.UNRESOLVED,
+            ImplicitResolution.KEEP_LUA,
+            ImplicitResolution.USE_JSON,
+        ]
+
+        if self.pair.base_implicit_ids is not None:
+            options.append(ImplicitResolution.USE_BINARY)
+
+        return tuple(options)
+    @property
+    def is_patchable(self) -> bool:
+        return (
+            self.pair.version_preview is not None
+            and self.pair.block.source_path is not None
+            and self.pair.implicit_id_verdict is ImplicitVerdict.MATCH
+            and not isinstance(self.pair, BaseMigrationReview)
+        )
+
+
+def build_version_rows(
+        analysis: PatchAnalysis,
+) -> tuple[VersionRow, ...]:
+    return tuple(
+        VersionRow(pair)
+        for pair in (*analysis.exact_matches, *analysis.migration_reviews)
+        if pair.has_changes or pair.requires_implicit_review
+    )
+
+
+def collect_version_edits(
+        rows: tuple[VersionRow, ...],
+        selected_keys: set[str],
+) -> tuple[VersionEdit, ...]:
+    return tuple(
+        (row.pair.block, row.pair.version_preview)
+        for row in rows
+        if row.key in selected_keys
+        and row.is_patchable
+        and row.pair.version_preview is not None
     )

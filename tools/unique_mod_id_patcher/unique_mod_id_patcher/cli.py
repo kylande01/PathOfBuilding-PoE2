@@ -3,7 +3,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .report import format_analysis_report, format_patch_report
+from .report import (
+    format_analysis_report,
+    format_patch_report,
+    format_version_previews,
+)
 from .workflow import analyze_files, analyze_patch_files
 from .models import ModMatchStatus
 from .patcher import write_mod_matches_to_file
@@ -47,6 +51,14 @@ def run_compare(arguments: Sequence[str]) -> int:
     parser.add_argument("--previous", required=True, type=Path)
     parser.add_argument("--current", required=True, type=Path)
     parser.add_argument("--unique-dir", required=True, type=Path)
+    parser.add_argument(
+        "--mod-text",
+        type=Path,
+        help="Include historical modifier review using ModItemExclusive.lua.",
+    )
+    parser.add_argument("--patch")
+    parser.add_argument("--previous-balance", type=Path)
+    parser.add_argument("--current-balance", type=Path)
     args = parser.parse_args(arguments)
 
     if not args.unique_dir.is_dir():
@@ -63,16 +75,34 @@ def run_compare(arguments: Sequence[str]) -> int:
             previous_path=args.previous,
             current_path=args.current,
             unique_lua_paths=paths,
+            mod_text_path=args.mod_text,
+            patch=args.patch,
+            previous_balance=args.previous_balance,
+            current_balance=args.current_balance,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
     print(format_patch_report(
-        result.analysis.comparisons,
+        result.analysis.exact_matches,
         previous_league=result.previous_league,
         current_league=result.current_league,
         skipped=result.analysis.skipped,
+        migration_reviews=result.analysis.migration_reviews,
     ))
+
+    if args.patch is not None:
+        print()
+        print(format_version_previews(result.analysis.exact_matches))
+
+    if args.mod_text is not None:
+        print()
+        print("Historical modifier review")
+        print(format_analysis_report(
+            result.reviewed_blocks,
+            show_sources=True,
+        ))
+
     return 0
 
 def main(arguments: Sequence[str] | None = None) -> int:

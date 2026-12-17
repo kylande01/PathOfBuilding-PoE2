@@ -110,16 +110,18 @@ class ReportTests(unittest.TestCase):
 
         report = format_analysis_report((analysis,))
 
-        self.assertIn(
-            "Unresolved line 11: UnknownMod",
-            report,
+        lines = report.splitlines()
+
+        self.assertEqual(
+            lines.count("Unresolved line 11: UnknownMod"),
+            1,
         )
-        self.assertIn(
-            (
-                "Ambiguous line 12: OldMod -> "
-                "FirstCandidate, SecondCandidate"
+
+        self.assertEqual(
+            lines.count(
+                "Ambiguous line 12: OldMod -> FirstCandidate, SecondCandidate"
             ),
-            report,
+            1,
         )
 
 if __name__ == "__main__":

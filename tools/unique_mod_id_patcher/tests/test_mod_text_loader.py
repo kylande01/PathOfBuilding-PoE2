@@ -1,6 +1,8 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+from unique_mod_id_patcher import mod_text_loader
 from unique_mod_id_patcher.mod_text_loader import load_mod_texts
 
 
@@ -59,6 +61,60 @@ class ModTextLoaderTests(unittest.TestCase):
                 "(10-15)% increased maximum Life "
                 "if 2 Elder Items are Equipped",
             ),
+        )
+
+    def test_catalog_uses_only_unveiled_mod_tags(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            primary = root / "ModItemExclusive.lua"
+            primary.write_bytes(FIXTURE_PATH.read_bytes())
+
+            (root / "ModVeiled.lua").write_text(
+                '''
+return {
+    ["SpiritMod"] = { type = "Prefix", affix = "", "+40 to Spirit", statOrder = { 1 }, modTags = { "spirit", "unveiled_mod" }, },
+    ["OtherMod"] = { affix = "", "+20 to Armour", statOrder = { 2 }, weightKey = { "unveiled_mod" }, modTags = { "defences" }, },
+}
+''',
+                encoding="utf-8",
+            )
+
+            catalog = mod_text_loader.load_mod_catalog(primary)
+
+        self.assertEqual(
+            catalog.texts["SpiritMod"],
+            ("+40 to Spirit",),
+        )
+        self.assertEqual(
+            catalog.texts["OtherMod"],
+            ("+20 to Armour",),
+        )
+        self.assertEqual(catalog.desecrated_ids, {"SpiritMod"})
+
+    def test_catalog_prefers_exclusive_definition(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            primary = root / "ModItemExclusive.lua"
+            primary.write_bytes(FIXTURE_PATH.read_bytes())
+
+            (root / "ModVeiled.lua").write_text(
+                '''
+return {
+    ["MovementVelocityUnique__7"] = { affix = "", "Wrong text", statOrder = { 1 }, modTags = { "unveiled_mod" }, },
+}
+''',
+                encoding="utf-8",
+            )
+
+            catalog = mod_text_loader.load_mod_catalog(primary)
+
+        self.assertEqual(
+            catalog.texts["MovementVelocityUnique__7"],
+            ("15% increased Movement Speed",),
+        )
+        self.assertNotIn(
+            "MovementVelocityUnique__7",
+            catalog.desecrated_ids,
         )
 
 if __name__ == "__main__":
