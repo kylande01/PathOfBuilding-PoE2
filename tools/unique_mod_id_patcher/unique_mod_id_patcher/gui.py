@@ -645,7 +645,6 @@ class UniqueModIdPatcherApp:
             text += f"\nLua implicits: {lua_ids}"
 
             for label, item in (
-                
                 ("Previous", pair.previous),
                 ("Current", pair.current),
             ):

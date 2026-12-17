@@ -586,7 +586,7 @@ def match_block_mods(
         binary_mod_ids: frozenset[str] = frozenset(),
 ) -> tuple[ModMatch, ...]:
     item_mod_ids = {mod.mod_id for mod in unique.mods}
-    
+
     occurrences = find_mod_occurrences(
         block,
         known_mod_ids=(

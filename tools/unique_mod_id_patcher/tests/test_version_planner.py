@@ -608,7 +608,7 @@ class VersionPlannerTests(unittest.TestCase):
                 f"{{version:4}}{new}",
             ),
         )
-    
+
     def test_version_extension_safeguards(self) -> None:
         header = (
             "Example Flask",
